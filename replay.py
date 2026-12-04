@@ -56,6 +56,7 @@ DEFAULT_CONFIG = {
     "discord_volume": 1.0,
     "autoclip": True,            # автоклипы в CS2 через Game State Integration
     "autoclip_kills": 3,         # сколько киллов за раунд нужно для автоклипа
+    "export_dir": "",            # последняя папка экспорта ("" = папка клипов)
 }
 RESOLUTIONS = {"original": None, "1440p": 1440, "1080p": 1080, "720p": 720}
 # (cq, maxrate в Мбит/с для 1080p60)
@@ -64,6 +65,7 @@ SEGMENT_SEC = 1
 PREVIEW_DIR = DATA_DIR / "previews"
 PROCCAP = RES_DIR / "bin" / "proccap" / "proccap.exe"
 TRACK_DIR = DATA_DIR / "tracks"
+EXPORT_DIR = DATA_DIR / "exports"
 PREVIEW_LOCK = threading.Lock()
 SR, CH = 48000, 2
 PA_LOCK = threading.Lock()  # PortAudio не потокобезопасен: init/terminate/перечисление только под замком
@@ -235,12 +237,20 @@ class Buffered:
         with self.lock:
             self.buf.append(a)
             self.size += len(a)
+            # Защита от бесконечного роста очереди при подвисании читателя (держим до 2 сек)
+            while self.size > SR * 2 and len(self.buf) > 1:
+                self.size -= len(self.buf.popleft())
 
     def take(self, n):
         out = np.zeros((n, 2), np.float32)
         with self.lock:
-            while self.size > SR * 0.15 and len(self.buf) > 1:  # не даём задержке накапливаться
-                self.size -= len(self.buf.popleft())
+            # Срезаем только накопленный дрейф сверх (n + 0.35с), чтобы никогда не выкидывать
+            # сэмплы, нужные текущему take(n), и не провоцировать периодические провалы звука.
+            max_keep = max(n + int(SR * 0.35), int(SR * 0.5))
+            target_keep = max(n + int(SR * 0.10), int(SR * 0.15))
+            if self.size > max_keep:
+                while self.size > target_keep and len(self.buf) > 1:
+                    self.size -= len(self.buf.popleft())
             got = 0
             while got < n and self.buf:
                 a = self.buf[0]
@@ -255,12 +265,36 @@ class Buffered:
         return out
 
 
-def discord_pid():
-    """PID главного процесса Discord (у остальных Discord.exe он родитель) или None."""
+def discord_pid(prefer=None):
+    """PID главного процесса Discord (у остальных Discord.exe он родитель) или None.
+    При нескольких корнях (временный helper/updater) держим текущий PID или выбираем
+    корень с наибольшим числом потомков и самым ранним временем запуска."""
     import psutil
-    procs = {p.pid: p for p in psutil.process_iter(["name", "ppid"]) if (p.info["name"] or "").lower() == "discord.exe"}
-    roots = [pid for pid, p in procs.items() if p.info["ppid"] not in procs]
-    return roots[0] if roots else None
+    procs = {}
+    for p in psutil.process_iter(["name", "ppid", "create_time"]):
+        try:
+            if (p.info["name"] or "").lower() == "discord.exe":
+                procs[p.pid] = (p.info["ppid"], p.info["create_time"] or 0.0)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    if not procs:
+        return None
+    roots = [pid for pid, (ppid, _) in procs.items() if ppid not in procs]
+    if not roots:
+        return min(procs, key=lambda pid: procs[pid][1])
+    if prefer in roots:
+        return prefer
+    children = {pid: 0 for pid in roots}
+    for pid in procs:
+        cur = pid
+        seen = set()
+        while cur in procs and cur not in seen:
+            seen.add(cur)
+            if cur in children:
+                children[cur] += 1
+                break
+            cur = procs[cur][0]
+    return max(roots, key=lambda pid: (children[pid], -procs[pid][1]))
 
 
 class ProcSource(Buffered):
@@ -277,7 +311,7 @@ class ProcSource(Buffered):
         threading.Thread(target=self._supervise, daemon=True).start()
 
     def _target(self):
-        pid = discord_pid()
+        pid = discord_pid(prefer=self.pid)
         if pid is None and self.mode == "exclude":
             pid = os.getpid()  # Discord не запущен — исключаем сами себя, то есть берём весь звук
         return pid
@@ -285,28 +319,51 @@ class ProcSource(Buffered):
     def _supervise(self):
         while not self.stop_evt.is_set():
             pid = self._target()
-            if pid != self.pid or (self.proc and self.proc.poll() is not None):
+            dead = self.proc is not None and self.proc.poll() is not None
+            if pid != self.pid or dead:
+                if dead and self.proc.stderr:
+                    try:
+                        err = self.proc.stderr.read().decode("utf-8", "replace").strip()
+                        if err:
+                            log.warning("proccap %s (%s) завершился (%s): %s",
+                                        self.name, self.mode, self.proc.returncode, err[:300])
+                    except Exception:
+                        pass
                 self._kill()
                 self.pid = pid
                 if pid:
-                    self.proc = subprocess.Popen([str(PROCCAP), str(pid), self.mode], stdout=subprocess.PIPE,
-                                                 stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+                    self.proc = subprocess.Popen(
+                        [str(PROCCAP), str(pid), self.mode],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        bufsize=0, creationflags=NO_WINDOW)
                     threading.Thread(target=self._read, args=(self.proc,), daemon=True).start()
                     log.info("audio source: %s (proccap %s pid %s)", self.name, self.mode, pid)
-            self.stop_evt.wait(3)
+            self.stop_evt.wait(1.0 if (self.proc is None or self.proc.poll() is not None) else 3.0)
 
     def _read(self, proc):
         chunk = SR // 100 * 8  # 10 мс float32 стерео
+        rem = b""
         while True:
             b = proc.stdout.read(chunk)
             if not b:
                 return
+            if rem:
+                b = rem + b
             n = len(b) // 8 * 8
-            self.push(np.frombuffer(b[:n], np.float32).reshape(-1, 2))
+            rem = b[n:]
+            if n:
+                self.push(np.frombuffer(b[:n], np.float32).reshape(-1, 2))
 
     def _kill(self):
-        if self.proc and self.proc.poll() is None:
-            self.proc.kill()
+        if self.proc:
+            if self.proc.poll() is None:
+                self.proc.kill()
+            for stream in (self.proc.stdout, self.proc.stderr):
+                if stream:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
         self.proc = None
 
     def close(self):
@@ -409,18 +466,25 @@ class Mixer:
         t0 = time.perf_counter()
         self.t0_wall = time.time()
         written = 0
+        chunk = SR // 50  # 20 мс (960 сэмплов, <= 15 КБ для 8 кан.): pipe.write не клинит в цикле
         while not self.stop_evt.is_set():
-            need = int((time.perf_counter() - t0) * SR) - written
-            if need > 0:
-                parts = [s.take(need) for s in self.sources]
-                mix = np.sum(parts, axis=0) if parts else np.zeros((need, 2), np.float32)
+            now = time.perf_counter()
+            need = int((now - t0) * SR) - written
+            if need > SR * 2:
+                # Если ffmpeg подвис дольше 2 сек, догоняем мягко, без заливки гигантской тишины
+                written = int((now - t0) * SR) - chunk
+                need = chunk
+            while need >= chunk and not self.stop_evt.is_set():
+                parts = [s.take(chunk) for s in self.sources]
+                mix = np.sum(parts, axis=0) if parts else np.zeros((chunk, 2), np.float32)
                 frame = np.concatenate([mix] + parts, axis=1) if self.split else mix
                 try:
                     pipe.write((np.clip(frame, -1, 1) * 32767).astype("<i2").tobytes())
                 except Exception:
                     return
-                written += need
-            time.sleep(0.01)
+                written += chunk
+                need -= chunk
+            self.stop_evt.wait(0.01)
 
     def stop(self):
         self.stop_evt.set()
@@ -448,11 +512,24 @@ class Recorder:
         self.encoders = {"h264": ["h264_nvenc", "h264_amf", "libx264"],
                          "hevc": ["hevc_nvenc", "hevc_amf", "libx264"]}[cfg["codec"]]
         self.mode = 0
+        self.gdigrab = False
+        self.dda_fails = 0
         self.titles = []
         self.last_span = None
         self.started_at = None
         self.thread = None
         self.cleaner = None
+
+    def _monitor(self):
+        mons = dxgi_monitors()
+        idx = int(self.cfg.get("monitor", 0) or 0)
+        if not mons:
+            return {"adapter": 0, "output": max(0, idx), "vendor": 0x10DE, "gpu": "",
+                    "w": 1920, "h": 1080, "left": 0, "top": 0, "primary": True}
+        if idx < 0 or idx >= len(mons):
+            log.warning("монитор %d не найден (всего %d), беру основной", idx, len(mons))
+            idx = 0
+        return mons[idx]
 
     def _cmd(self, seg_dir, titles):
         has_audio = bool(titles)
@@ -466,26 +543,72 @@ class Recorder:
             cq, mbit = cq + 1, mbit * 0.65
         br = f"{mbit:.1f}M"
 
-        zero_copy = height is None and enc.endswith("nvenc")  # кадры прямо из видеопамяти в NVENC
-        cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
-               f"ddagrab=output_idx={c['monitor']}:framerate={fps}:draw_mouse=1"]
+        mon = self._monitor()
+        adapter_idx = mon["adapter"]
+        output_idx = mon["output"]
+        is_nv_adapter = (mon["vendor"] == 0x10DE)
+        use_gdigrab = self.gdigrab
+        # ddagrab через -f lavfi игнорирует -filter_hw_device и всегда берёт DXGI адаптер 0.
+        # Для второго GPU (например, монитор на встроенной AMD/Intel графике) запускаем ddagrab
+        # внутри -filter_complex с явным d3d11va=dda:<adapter_idx>, а для NVENC добавляем cuda=nv:0.
+        use_complex_dda = (not use_gdigrab) and (adapter_idx != 0 or not is_nv_adapter)
+        zero_copy = (not use_gdigrab) and (not use_complex_dda) and (height is None) and enc.endswith("nvenc")
+
+        size = f"-2:'min(ih,{height})':flags=bilinear:" if height else "trunc(iw/2)*2:trunc(ih/2)*2:"
+        cmd = [FFMPEG, "-hide_banner", "-loglevel", "error"]
+        audio_input = 1
+
+        if use_gdigrab:
+            cmd += ["-f", "gdigrab", "-framerate", str(fps), "-draw_mouse", "1",
+                    "-offset_x", str(mon["left"]), "-offset_y", str(mon["top"]),
+                    "-video_size", f"{mon['w']}x{mon['h']}", "-i", "desktop"]
+        elif use_complex_dda:
+            cmd += ["-init_hw_device", f"d3d11va=dda:{adapter_idx}"]
+            if enc.endswith("nvenc"):
+                cmd += ["-init_hw_device", "cuda=nv:0"]
+            cmd += ["-filter_hw_device", "dda"]
+            audio_input = 0
+        else:
+            cmd += ["-f", "lavfi", "-i", f"ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=1"]
+
         if has_audio:
+            cmd += ["-thread_queue_size", "1024"]
             if c["audio_offset_ms"]:
                 cmd += ["-itsoffset", str(c["audio_offset_ms"] / 1000)]
-            cmd += ["-f", "s16le", "-ar", str(SR), "-ac", str(2 * len(titles)), "-i", "pipe:0", "-map", "0:v"]
-            if len(titles) == 1:
-                cmd += ["-map", "1:a"]
-            else:  # одна многоканальная труба → по стерео-дорожке на каждую пару каналов
+            cmd += ["-f", "s16le", "-ar", str(SR), "-ac", str(2 * len(titles)), "-i", "pipe:0"]
+
+        if use_complex_dda:
+            v_graph = (f"ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=1,"
+                       f"hwdownload,format=bgra,scale={size}out_color_matrix=bt709:out_range=tv,format=yuv420p[v]")
+            if has_audio and len(titles) > 1:
                 n = len(titles)
-                graph = f"[1:a]asplit={n}" + "".join(f"[s{i}]" for i in range(n)) + ";" + ";".join(
+                a_graph = f"[{audio_input}:a]asplit={n}" + "".join(f"[s{i}]" for i in range(n)) + ";" + ";".join(
                     f"[s{i}]pan=stereo|c0=c{2 * i}|c1=c{2 * i + 1}[a{i}]" for i in range(n))
-                cmd += ["-filter_complex", graph]
+                cmd += ["-filter_complex", f"{v_graph};{a_graph}", "-map", "[v]"]
                 for i in range(n):
                     cmd += ["-map", f"[a{i}]"]
-        if not zero_copy:
-            size = f"-2:'min(ih,{height})':flags=bilinear:" if height else ""
-            cmd += ["-vf", f"hwdownload,format=bgra,scale={size}out_color_matrix=bt709:out_range=tv,format=yuv420p",
-                    "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
+            else:
+                cmd += ["-filter_complex", v_graph, "-map", "[v]"]
+                if has_audio:
+                    cmd += ["-map", f"{audio_input}:a"]
+            cmd += ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
+        else:
+            cmd += ["-map", "0:v"]
+            if has_audio:
+                if len(titles) == 1:
+                    cmd += ["-map", f"{audio_input}:a"]
+                else:  # одна многоканальная труба → по стерео-дорожке на каждую пару каналов
+                    n = len(titles)
+                    graph = f"[{audio_input}:a]asplit={n}" + "".join(f"[s{i}]" for i in range(n)) + ";" + ";".join(
+                        f"[s{i}]pan=stereo|c0=c{2 * i}|c1=c{2 * i + 1}[a{i}]" for i in range(n))
+                    cmd += ["-filter_complex", graph]
+                    for i in range(n):
+                        cmd += ["-map", f"[a{i}]"]
+            if not zero_copy:
+                prefix = "" if use_gdigrab else "hwdownload,format=bgra,"
+                cmd += ["-vf", f"{prefix}scale={size}out_color_matrix=bt709:out_range=tv,format=yuv420p",
+                        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]
+
         if enc.endswith("nvenc"):
             # p2 + небольшой пул поверхностей: ~10% NVENC и меньше памяти, качество держит cq
             cmd += ["-c:v", enc, "-preset", "p2", "-surfaces", "8", "-delay", "0",
@@ -523,7 +646,8 @@ class Recorder:
             log.info("ffmpeg: %s", subprocess.list2cmdline(cmd))
             started = time.time()
             self.stderr_tail.clear()
-            self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=NO_WINDOW)
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE,
+                                         bufsize=0, creationflags=NO_WINDOW)
             threading.Thread(target=self._read_stderr, args=(self.proc,), daemon=True).start()
             if self.mixer.sources:
                 self.mixer.start(self.proc.stdin)
@@ -533,10 +657,22 @@ class Recorder:
                 break
             log.error("ffmpeg упал (код %s): %s", self.proc.returncode, " | ".join(self.stderr_tail))
             tail = " ".join(self.stderr_tail).lower()
-            encoder_broken = any(k in tail for k in ("opening encoder", "nvenc", "amf", "cannot load", "no capable devices"))
+            dda_error = any(k in tail for k in ("parsed_ddagrab", "ddagrab", "error opening input",
+                                                "error during demuxing", "could not open encoder before eof"))
+            encoder_broken = (not dda_error) and any(k in tail for k in (
+                "error while opening encoder", "openencodesessionex failed", "cannot load",
+                "no capable devices", "driver does not support", "unsupported device", "amf failed"))
             if encoder_broken and time.time() - started < 8 and self.mode < len(self.encoders) - 1:
                 self.mode += 1
                 log.info("пробую другой энкодер: %s", self.encoders[self.mode])
+            elif (not self.gdigrab) and any(k in tail for k in (
+                    "failed to enumerate dxgi output", "887a0004", "unsupported", "failed to create duplication")):
+                self.dda_fails += 1
+                if self.dda_fails >= 2:
+                    self.gdigrab = True
+                    log.warning("ddagrab не поддерживается на этом экране — переключаюсь на gdigrab")
+            elif time.time() - started >= 15:
+                self.dda_fails = 0
             self.stop_evt.wait(2)
 
     def _wait_for_capture(self):
@@ -689,7 +825,7 @@ class Recorder:
         lst = BUF_DIR / f"hl_{stamp}.txt"
         lst.write_text("".join(f"file '{x.as_posix()}'\n" for x in parts), encoding="utf-8")
         r = subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0",
-                            "-i", str(lst), "-map", "0", "-c", "copy", *self._track_meta(),
+                            "-i", str(lst), "-map", "0:v:0", "-map", "0:a?", "-c", "copy", *self._track_meta(),
                             "-movflags", "+faststart", str(out)], capture_output=True, creationflags=NO_WINDOW)
         for x in parts + [lst]:
             x.unlink(missing_ok=True)
@@ -801,24 +937,160 @@ def foreground_app_name():
 
 # ---------------------------------------------------------------- UI (pywebview)
 
-def monitor_list():
-    """Мониторы в порядке, в котором их нумерует Desktop Duplication (основной первый)."""
-    mons = []
-    proc = ctypes.WINFUNCTYPE(ctypes.c_int, wt.HMONITOR, wt.HDC, ctypes.POINTER(wt.RECT), wt.LPARAM)
+def _physical_rect(device_name, fallback_rect):
+    """Физические координаты и разрешение монитора (не зависят от DPI-масштаба процесса)."""
+    class DEVMODEW(ctypes.Structure):
+        _fields_ = [
+            ("dmDeviceName", ctypes.c_wchar * 32),
+            ("dmSpecVersion", ctypes.c_ushort), ("dmDriverVersion", ctypes.c_ushort),
+            ("dmSize", ctypes.c_ushort), ("dmDriverExtra", ctypes.c_ushort),
+            ("dmFields", wt.DWORD),
+            ("dmPosition_x", ctypes.c_long), ("dmPosition_y", ctypes.c_long),
+            ("dmDisplayOrientation", wt.DWORD), ("dmDisplayFixedOutput", wt.DWORD),
+            ("dmColor", ctypes.c_short), ("dmDuplex", ctypes.c_short),
+            ("dmYResolution", ctypes.c_short), ("dmTTOption", ctypes.c_short),
+            ("dmCollate", ctypes.c_short),
+            ("dmFormName", ctypes.c_wchar * 32),
+            ("dmLogPixels", ctypes.c_ushort),
+            ("dmBitsPerPel", wt.DWORD), ("dmPelsWidth", wt.DWORD), ("dmPelsHeight", wt.DWORD),
+            ("dmDisplayFlags", wt.DWORD), ("dmDisplayFrequency", wt.DWORD),
+            ("dmICMMethod", wt.DWORD), ("dmICMIntent", wt.DWORD),
+            ("dmMediaType", wt.DWORD), ("dmDitherType", wt.DWORD),
+            ("dmReserved1", wt.DWORD), ("dmReserved2", wt.DWORD),
+            ("dmPanningWidth", wt.DWORD), ("dmPanningHeight", wt.DWORD),
+        ]
+
+    dm = DEVMODEW(dmSize=ctypes.sizeof(DEVMODEW))
+    if device_name and user32.EnumDisplaySettingsW(device_name, -1, ctypes.byref(dm)):
+        return dm.dmPosition_x, dm.dmPosition_y, int(dm.dmPelsWidth), int(dm.dmPelsHeight)
+    return (fallback_rect.left, fallback_rect.top,
+            fallback_rect.right - fallback_rect.left, fallback_rect.bottom - fallback_rect.top)
+
+
+def dxgi_monitors():
+    """Список подключённых мониторов с реальными индексами DXGI (adapter, output) для ddagrab.
+    На системах с двумя видеокартами (например, NVIDIA + встроенная AMD/Intel) второй монитор
+    живёт на другом DXGI-адаптере (adapter=1, output=0), а не на (adapter=0, output=1)."""
+    class GUID(ctypes.Structure):
+        _fields_ = [("Data1", ctypes.c_ulong), ("Data2", ctypes.c_ushort),
+                    ("Data3", ctypes.c_ushort), ("Data4", ctypes.c_ubyte * 8)]
+
+    class DXGI_ADAPTER_DESC1(ctypes.Structure):
+        _fields_ = [
+            ("Description", ctypes.c_wchar * 128),
+            ("VendorId", ctypes.c_uint), ("DeviceId", ctypes.c_uint),
+            ("SubSysId", ctypes.c_uint), ("Revision", ctypes.c_uint),
+            ("DedicatedVideoMemory", ctypes.c_size_t),
+            ("DedicatedSystemMemory", ctypes.c_size_t),
+            ("SharedSystemMemory", ctypes.c_size_t),
+            ("AdapterLuid_Low", ctypes.c_uint), ("AdapterLuid_High", ctypes.c_int),
+            ("Flags", ctypes.c_uint),
+        ]
+
+    class DXGI_OUTPUT_DESC(ctypes.Structure):
+        _fields_ = [
+            ("DeviceName", ctypes.c_wchar * 32),
+            ("DesktopCoordinates", wt.RECT),
+            ("AttachedToDesktop", wt.BOOL),
+            ("Rotation", ctypes.c_int),
+            ("Monitor", wt.HMONITOR),
+        ]
 
     class MONITORINFO(ctypes.Structure):
         _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT), ("rcWork", wt.RECT), ("dwFlags", wt.DWORD)]
 
-    def cb(h, hdc, rect, lp):
-        mi = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
-        user32.GetMonitorInfoW(h, ctypes.byref(mi))
-        r = mi.rcMonitor
-        mons.append({"w": r.right - r.left, "h": r.bottom - r.top, "primary": bool(mi.dwFlags & 1)})
-        return 1
+    def vtable(ptr):
+        return ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
 
-    user32.EnumDisplayMonitors(None, None, proc(cb), 0)
-    mons.sort(key=lambda m: not m["primary"])
-    return [f"{m['w']}×{m['h']}" + (" · основной" if m["primary"] else "") for m in mons]
+    Release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)
+    EnumAdapters1 = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p))
+    EnumOutputs = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p))
+    GetDesc1 = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(DXGI_ADAPTER_DESC1))
+    GetOutDesc = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(DXGI_OUTPUT_DESC))
+
+    mons = []
+    try:
+        dxgi = ctypes.windll.dxgi
+        dxgi.CreateDXGIFactory1.argtypes = [ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)]
+        dxgi.CreateDXGIFactory1.restype = ctypes.c_long
+        iid = GUID(0x770AAE78, 0xF26F, 0x4DBA, (ctypes.c_ubyte * 8)(0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87))
+        fac = ctypes.c_void_p()
+        if dxgi.CreateDXGIFactory1(ctypes.byref(iid), ctypes.byref(fac)) == 0 and fac.value:
+            try:
+                fvt = vtable(fac)
+                enum_adp = EnumAdapters1(fvt[12])
+                ai = 0
+                while True:
+                    adp = ctypes.c_void_p()
+                    if enum_adp(fac, ai, ctypes.byref(adp)) != 0 or not adp.value:
+                        break
+                    try:
+                        avt = vtable(adp)
+                        ad = DXGI_ADAPTER_DESC1()
+                        GetDesc1(avt[10])(adp, ctypes.byref(ad))
+                        enum_out = EnumOutputs(avt[7])
+                        oi = 0
+                        while True:
+                            outp = ctypes.c_void_p()
+                            if enum_out(adp, oi, ctypes.byref(outp)) != 0 or not outp.value:
+                                break
+                            try:
+                                ovt = vtable(outp)
+                                od = DXGI_OUTPUT_DESC()
+                                if GetOutDesc(ovt[7])(outp, ctypes.byref(od)) == 0 and od.AttachedToDesktop:
+                                    mi = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+                                    primary = bool(od.Monitor and user32.GetMonitorInfoW(od.Monitor, ctypes.byref(mi)) and (mi.dwFlags & 1))
+                                    left, top, w, h = _physical_rect(od.DeviceName, od.DesktopCoordinates)
+                                    mons.append({
+                                        "adapter": ai, "output": oi,
+                                        "vendor": int(ad.VendorId), "gpu": ad.Description.strip(),
+                                        "name": od.DeviceName,
+                                        "left": left, "top": top, "w": w, "h": h,
+                                        "primary": primary,
+                                    })
+                            finally:
+                                Release(vtable(outp)[2])(outp)
+                            oi += 1
+                    finally:
+                        Release(vtable(adp)[2])(adp)
+                    ai += 1
+            finally:
+                Release(vtable(fac)[2])(fac)
+    except Exception as e:
+        log.warning("DXGI enum failed, fallback to EnumDisplayMonitors: %s", e)
+
+    if not mons:
+        proc = ctypes.WINFUNCTYPE(ctypes.c_int, wt.HMONITOR, wt.HDC, ctypes.POINTER(wt.RECT), wt.LPARAM)
+
+        def cb(h, hdc, rect, lp):
+            mi = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+            user32.GetMonitorInfoW(h, ctypes.byref(mi))
+            r = mi.rcMonitor
+            mons.append({"adapter": 0, "output": len(mons), "vendor": 0x10DE, "gpu": "",
+                         "name": "", "left": r.left, "top": r.top,
+                         "w": r.right - r.left, "h": r.bottom - r.top,
+                         "primary": bool(mi.dwFlags & 1)})
+            return 1
+
+        user32.EnumDisplayMonitors(None, None, proc(cb), 0)
+
+    mons.sort(key=lambda m: (not m["primary"], m["adapter"], m["output"]))
+    return mons
+
+
+def monitor_list():
+    """Подписи мониторов для настроек (основной всегда первый)."""
+    mons = dxgi_monitors()
+    multi_gpu = len({m["adapter"] for m in mons}) > 1
+    out = []
+    for m in mons:
+        label = f"{m['w']}×{m['h']}"
+        if m["primary"]:
+            label += " · основной"
+        if multi_gpu and m["gpu"]:
+            label += f" ({m['gpu']})"
+        out.append(label)
+    return out
 
 
 def clip_codec(clip):
@@ -838,14 +1110,21 @@ def clip_meta(clip):
         return {}
 
 
-def clip_tracks(clip, info):
-    """Отдельные аудиодорожки клипа (кроме нулевой — общего микса) в кэш .m4a для плеера, без пережатия."""
+def clip_audio_names(info):
+    """Список подписей всех аудиодорожек клипа в порядке потоков."""
     import re
     names = []
     for block in re.split(r"\n(?=\s*Stream #)", info):
         if re.search(r"Stream #0:\d+.*: Audio:", block):
             m = re.search(r"(?:handler_name|title)\s*:\s*(.+)", block)
-            names.append(m.group(1).strip() if m and m.group(1).strip() != "SoundHandler" else "")
+            val = m.group(1).strip() if m else ""
+            names.append(val if val and val != "SoundHandler" else "")
+    return names
+
+
+def clip_tracks(clip, info):
+    """Отдельные аудиодорожки клипа (кроме нулевой — общего микса) в кэш .m4a для плеера, без пережатия."""
+    names = clip_audio_names(info)
     if len(names) < 2:
         return []
     TRACK_DIR.mkdir(parents=True, exist_ok=True)
@@ -864,6 +1143,117 @@ def clip_tracks(clip, info):
                 for f in TRACK_DIR.glob(f"{st}__*.m4a"):
                     f.unlink(missing_ok=True)
     return [(names[i] or f"Дорожка {i + 1}", o) for i, o in enumerate(outs, 1) if o.exists()]
+
+
+def export_clip_file(src, dst, tracks):
+    """Экспортирует клип в универсальный однодорожечный MP4 с выбранной громкостью дорожек.
+    Видео копируется без пережатия (-c:v copy), пересводится только звук — экспорт идёт < 1 сек."""
+    info = clip_codec(src)
+    n_audio = len(clip_audio_names(info))
+    active = []
+    for t in (tracks or []):
+        idx = int(t.get("index", 0))
+        vol = max(0.0, min(4.0, float(t.get("volume", 1.0))))
+        if 0 <= idx < n_audio and vol > 0.001:
+            active.append((idx, vol))
+
+    dst = Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    pending = dst.with_name(f".exp_{time.time_ns()}.part")
+    cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-i", str(src), "-map", "0:v:0", "-c:v", "copy"]
+    if not active:
+        cmd += ["-an"]
+    elif len(active) == 1 and abs(active[0][1] - 1.0) < 0.005:
+        cmd += ["-map", f"0:a:{active[0][0]}", "-c:a", "copy",
+                "-metadata:s:a:0", "title=Audio", "-metadata:s:a:0", "handler_name=Audio",
+                "-disposition:a:0", "default"]
+    elif len(active) == 1:
+        idx, vol = active[0]
+        cmd += ["-filter_complex", f"[0:a:{idx}]volume={vol:.3f},alimiter=limit=0.98[aout]",
+                "-map", "[aout]", "-c:a", "aac", "-b:a", "192k",
+                "-metadata:s:a:0", "title=Audio", "-metadata:s:a:0", "handler_name=Audio",
+                "-disposition:a:0", "default"]
+    else:
+        parts = [f"[0:a:{idx}]volume={vol:.3f}[t{k}]" for k, (idx, vol) in enumerate(active)]
+        ins = "".join(f"[t{k}]" for k in range(len(active)))
+        graph = ";".join(parts) + (
+            f";{ins}amix=inputs={len(active)}:duration=longest:dropout_transition=0:normalize=0,"
+            "alimiter=limit=0.98[aout]"
+        )
+        cmd += ["-filter_complex", graph, "-map", "[aout]", "-c:a", "aac", "-b:a", "192k",
+                "-metadata:s:a:0", "title=Audio", "-metadata:s:a:0", "handler_name=Audio",
+                "-disposition:a:0", "default"]
+    cmd += ["-movflags", "+faststart", "-f", "mp4", str(pending)]
+    try:
+        r = subprocess.run(cmd, capture_output=True, creationflags=NO_WINDOW)
+        if r.returncode != 0 or not pending.exists():
+            raise RuntimeError(r.stderr.decode("utf-8", "replace")[-500:] or "ошибка ffmpeg при экспорте")
+        pending.replace(dst)
+    finally:
+        pending.unlink(missing_ok=True)
+    return dst
+
+
+def copy_file_to_clipboard(path):
+    """Кладёт файл в буфер обмена Windows (CF_HDROP) — Ctrl+V вставит его в Discord, Telegram или Проводник."""
+    import struct
+    p = str(Path(path).resolve())
+    data = struct.pack("<IiiII", 20, 0, 0, 0, 1) + (p + "\0\0").encode("utf-16-le")
+    GMEM_MOVEABLE, GMEM_ZEROINIT, CF_HDROP = 0x0002, 0x0040, 15
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    k32.GlobalAlloc.argtypes = [wt.UINT, ctypes.c_size_t]
+    k32.GlobalAlloc.restype = ctypes.c_void_p
+    k32.GlobalLock.argtypes = [ctypes.c_void_p]
+    k32.GlobalLock.restype = ctypes.c_void_p
+    k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    k32.GlobalUnlock.restype = wt.BOOL
+    k32.GlobalFree.argtypes = [ctypes.c_void_p]
+    k32.GlobalFree.restype = ctypes.c_void_p
+    u32.OpenClipboard.argtypes = [wt.HWND]
+    u32.OpenClipboard.restype = wt.BOOL
+    u32.EmptyClipboard.argtypes = []
+    u32.EmptyClipboard.restype = wt.BOOL
+    u32.SetClipboardData.argtypes = [wt.UINT, ctypes.c_void_p]
+    u32.SetClipboardData.restype = ctypes.c_void_p
+    u32.CloseClipboard.argtypes = []
+    u32.CloseClipboard.restype = wt.BOOL
+
+    hmem = k32.GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, len(data))
+    if not hmem:
+        raise OSError("не удалось выделить память для буфера обмена")
+    ptr = k32.GlobalLock(hmem)
+    if not ptr:
+        k32.GlobalFree(hmem)
+        raise OSError("не удалось заблокировать память для буфера обмена")
+    ctypes.memmove(ptr, data, len(data))
+    k32.GlobalUnlock(hmem)
+
+    for _ in range(10):
+        if u32.OpenClipboard(None):
+            break
+        time.sleep(0.05)
+    else:
+        k32.GlobalFree(hmem)
+        raise OSError("буфер обмена занят другой программой")
+    try:
+        u32.EmptyClipboard()
+        if not u32.SetClipboardData(CF_HDROP, hmem):
+            k32.GlobalFree(hmem)
+            raise OSError("не удалось записать файл в буфер обмена")
+    finally:
+        u32.CloseClipboard()
+
+
+def cleanup_exports(keep=15):
+    """Удаляет старые временные экспорты из кэша буфера обмена."""
+    if not EXPORT_DIR.exists():
+        return
+    dirs = sorted([d for d in EXPORT_DIR.iterdir() if d.is_dir()],
+                  key=lambda d: d.stat().st_mtime, reverse=True)
+    for d in dirs[keep:]:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def preview_for(clip, build=True):
@@ -1125,6 +1515,55 @@ class Api:
     def reveal_clip(self, path):
         if Path(path).parent == output_dir(self._app.cfg):
             subprocess.Popen(["explorer", "/select,", path])
+
+    def export_info(self, path):
+        """Список дорожек клипа для окна экспорта."""
+        p = self._own(path)
+        names = clip_audio_names(clip_codec(p))
+        if len(names) >= 2:
+            tracks = [{"index": i, "title": names[i] or f"Дорожка {i + 1}"} for i in range(1, len(names))]
+        elif len(names) == 1:
+            tracks = [{"index": 0, "title": names[0] or "Звук"}]
+        else:
+            tracks = []
+        return {"name": p.stem, "tracks": tracks}
+
+    def export_save(self, path, tracks):
+        """Экспорт клипа с выбранным миксом дорожек в выбранный файл/папку."""
+        import webview
+        p = self._own(path)
+        base_dir = Path(os.path.expandvars(self._app.cfg.get("export_dir") or "")) if self._app.cfg.get("export_dir") else output_dir(self._app.cfg)
+        if not base_dir.is_dir():
+            base_dir = output_dir(self._app.cfg)
+        dlg = getattr(getattr(webview, "FileDialog", None), "SAVE", webview.SAVE_DIALOG)
+        r = self._app.window.create_file_dialog(
+            dlg, directory=str(base_dir), save_filename=f"{p.stem}_export.mp4",
+            file_types=("Видео MP4 (*.mp4)",))
+        if not r:
+            return {"saved": False}
+        chosen = r[0] if isinstance(r, (list, tuple)) else r
+        if not chosen:
+            return {"saved": False}
+        dst = Path(chosen)
+        if dst.suffix.lower() != ".mp4":
+            dst = dst.with_suffix(".mp4")
+        export_clip_file(p, dst, tracks)
+        self._app.cfg["export_dir"] = str(dst.parent)
+        save_config(self._app.cfg)
+        if dst.parent == output_dir(self._app.cfg):
+            self._app.clips_version += 1
+        log.info("клип экспортирован: %s (%.1f МБ)", dst, dst.stat().st_size / 2**20)
+        return {"saved": True, "path": str(dst), "name": dst.name, "size": dst.stat().st_size}
+
+    def export_clipboard(self, path, tracks):
+        """Экспорт клипа с выбранным миксом дорожек и копирование файла в буфер обмена Windows (CF_HDROP)."""
+        p = self._own(path)
+        cleanup_exports()
+        dst = EXPORT_DIR / str(time.time_ns()) / f"{p.stem}.mp4"
+        export_clip_file(p, dst, tracks)
+        copy_file_to_clipboard(dst)
+        log.info("клип скопирован в буфер обмена: %s (%.1f МБ)", dst, dst.stat().st_size / 2**20)
+        return {"ok": True, "path": str(dst), "name": dst.name, "size": dst.stat().st_size}
 
 
 # ---------------------------------------------------------------- media server

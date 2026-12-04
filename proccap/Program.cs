@@ -33,6 +33,7 @@ static class Program
 
     static void Run(uint pid, bool exclude)
     {
+        try { Thread.CurrentThread.Priority = ThreadPriority.AboveNormal; } catch { }
         var client = Activate(pid, exclude);
         var fmt = new WAVEFORMATEX
         {
@@ -45,7 +46,9 @@ static class Program
             cbSize = 0,
         };
         const uint LOOPBACK = 0x00020000, EVENTCALLBACK = 0x00040000, AUTOCONVERTPCM = 0x80000000, SRC_DEFAULT_QUALITY = 0x08000000;
-        Check(client.Initialize(0, LOOPBACK | EVENTCALLBACK | AUTOCONVERTPCM | SRC_DEFAULT_QUALITY, 200000, 0, ref fmt, IntPtr.Zero));
+        // 200 мс буфер (в 100-нс единицах) защищает от пропусков под высокой нагрузкой CPU,
+        // при этом EVENTCALLBACK всё равно будит поток на каждом периоде (~10 мс) без лишней задержки.
+        Check(client.Initialize(0, LOOPBACK | EVENTCALLBACK | AUTOCONVERTPCM | SRC_DEFAULT_QUALITY, 2000000, 0, ref fmt, IntPtr.Zero));
         var evt = new AutoResetEvent(false);
         Check(client.SetEventHandle(evt.SafeWaitHandle.DangerousGetHandle()));
         var iid = typeof(IAudioCaptureClient).GUID;

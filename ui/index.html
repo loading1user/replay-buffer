@@ -146,6 +146,25 @@
   .modal h3 { margin: 0 0 8px; font-size: 16px; }
   .modal p { margin: 0 0 18px; color: var(--muted); word-break: break-word; }
   .modal .row-btns { display: flex; justify-content: flex-end; gap: 8px; }
+  .modal.exp-modal { width: min(500px, calc(100vw - 40px)); }
+  .exp-sub { margin: 0 0 14px; color: var(--muted); font-size: 13px; word-break: break-word; }
+  .exp-presets { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+  .exp-presets .btn { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
+  .exp-tracks { display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px; }
+  .exp-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 10px;
+    background: var(--bg); border: 1px solid var(--line); }
+  .exp-row .icon-btn { width: 32px; height: 32px; flex: none; }
+  .exp-row .icon-btn svg { width: 17px; height: 17px; }
+  .exp-row b { min-width: 82px; font-weight: 600; font-size: 13px; }
+  .exp-row input[type=range] { flex: 1; max-width: none; height: 5px; }
+  .exp-row input[type=range]::-webkit-slider-thumb { width: 14px; height: 14px; border-width: 3px; }
+  .exp-row .val { min-width: 44px; text-align: right; font-size: 12px; color: var(--muted); }
+  .exp-row.off { opacity: .6; }
+  .exp-row.off b, .exp-row.off .val { color: var(--dim); text-decoration: line-through; }
+  .exp-note { margin: 0 0 18px; color: var(--dim); font-size: 12px; line-height: 1.45; }
+  .exp-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+  .exp-actions .btn[disabled] { opacity: .55; pointer-events: none; }
+  .pl-export-btn { padding: 6px 12px; margin-right: 4px; }
   .btn.del { background: #e5343f; border-color: #e5343f; color: #fff; font-weight: 600; }
   .btn.del:hover { background: #ff4752; }
   .pl-title { display: flex; align-items: center; gap: 6px; }
@@ -432,6 +451,7 @@
   <div class="pl-top">
     <div class="pl-title"><div><b id="plName"></b><small id="plMeta"></small></div>
       <button class="icon-btn" id="plRename" title="Переименовать (F2)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3l5 5L8 21H3v-5z"/></svg></button></div>
+    <button class="btn primary pl-export-btn" id="plExport" title="Экспорт / поделиться (E)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M8 7l4-4 4 4"/><path d="M5 14v5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5"/></svg>Экспорт</button>
     <button class="icon-btn" id="plPrev" title="Предыдущий клип (Shift+P)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></button>
     <button class="icon-btn" id="plNext" title="Следующий клип (Shift+N)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></button>
     <button class="icon-btn" id="plReveal" title="Показать в папке"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></button>
@@ -459,7 +479,7 @@
   <div class="pl-help">
     <span><kbd>Пробел</kbd>пауза</span><span><kbd>Б</kbd><kbd>Ю</kbd>кадр назад / вперёд</span><span><kbd>←</kbd><kbd>→</kbd>5 сек</span>
     <span><kbd>J</kbd><kbd>L</kbd>10 сек</span><span><kbd>Shift</kbd>+<kbd>Б</kbd><kbd>Ю</kbd>скорость</span><span><kbd>0</kbd>–<kbd>9</kbd>перемотка в %</span>
-    <span><kbd>F</kbd>весь экран</span><span><kbd>M</kbd>звук</span><span><kbd>F2</kbd>переименовать</span><span><kbd>Del</kbd>удалить</span><span><kbd>Esc</kbd>закрыть</span>
+    <span><kbd>F</kbd>весь экран</span><span><kbd>M</kbd>звук</span><span><kbd>E</kbd>экспорт</span><span><kbd>F2</kbd>переименовать</span><span><kbd>Del</kbd>удалить</span><span><kbd>Esc</kbd>закрыть</span>
   </div>
 </div>
 
@@ -467,6 +487,19 @@
   <h3>Удалить клип?</h3>
   <p id="delText"></p>
   <div class="row-btns"><button class="btn" id="delCancel">Отмена</button><button class="btn del" id="delOk"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>Удалить</button></div>
+</div></div>
+
+<div class="modal-bg" id="exportModal"><div class="modal exp-modal">
+  <h3>Экспорт клипа</h3>
+  <div class="exp-sub" id="expName"></div>
+  <div class="exp-presets" id="expPresets"></div>
+  <div class="exp-tracks" id="expTracks"></div>
+  <div class="exp-note">Клип сохранится без пережатия видео с одной общей аудиодорожкой — звук будет слышен в VLC, Telegram, Discord и любом другом плеере.</div>
+  <div class="exp-actions">
+    <button class="btn" id="expCancel">Отмена</button>
+    <button class="btn" id="expSave"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Сохранить в папку…</button>
+    <button class="btn primary" id="expClip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>В буфер обмена</button>
+  </div>
 </div></div>
 
 <div class="toast" id="toast"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg><span id="toastText"></span></div>
@@ -668,6 +701,7 @@ function clipCard(c) {
     </div>
     <div class="clip-info"><div><b></b><small>${c.time}</small></div>
       <div class="acts">
+        <button class="icon-btn" data-a="export" title="Экспорт / поделиться"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M8 7l4-4 4 4"/><path d="M5 14v5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5"/></svg></button>
         <button class="icon-btn" data-a="rename" title="Переименовать"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3l5 5L8 21H3v-5z"/></svg></button>
         <button class="icon-btn" data-a="reveal" title="Показать в папке"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></button>
         <button class="icon-btn danger" data-a="delete" title="Удалить"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg></button>
@@ -682,6 +716,7 @@ function clipCard(c) {
   el.querySelectorAll("[data-a]").forEach(btn => btn.onclick = e => {
     e.stopPropagation();
     const a = btn.dataset.a;
+    if (a === "export") openExport(c, false);
     if (a === "reveal") api.reveal_clip(c.path);
     if (a === "delete") askDelete(c);
     if (a === "rename") inlineRename(b, c);
@@ -792,6 +827,127 @@ window.addEventListener("keydown", e => {
   e.stopPropagation();
   if (e.key === "Escape") { e.preventDefault(); closeDelete(); }
   if (e.key === "Enter") { e.preventDefault(); $("#delOk").click(); }
+}, true);
+
+// ---------- экспорт / поделиться
+let expClip = null, expTracks = [], expBusy = false;
+function renderExportTracks() {
+  const box = $("#expTracks");
+  box.innerHTML = "";
+  if (!expTracks.length) {
+    box.innerHTML = '<div class="hint">В этом клипе нет аудиодорожек — сохранится только видео.</div>';
+    return;
+  }
+  expTracks.forEach(t => {
+    const el = document.createElement("div");
+    el.className = "exp-row" + (t.muted || t.vol === 0 ? " off" : "");
+    el.innerHTML = `<button class="icon-btn" title="Выключить / включить">${TRACK_ICON[t.title] || ICONS.vol}</button><b></b>
+      <input type="range" min="0" max="200" step="5"><span class="val"></span>`;
+    el.querySelector("b").textContent = t.title;
+    const r = el.querySelector("input"), val = el.querySelector(".val");
+    const sync = () => {
+      const off = t.muted || t.vol === 0;
+      r.value = t.muted ? 0 : Math.round(t.vol * 100);
+      rangeFill(r);
+      val.textContent = off ? "Выкл" : r.value + "%";
+      el.classList.toggle("off", off);
+    };
+    r.oninput = () => { t.vol = r.value / 100; t.muted = t.vol === 0; sync(); };
+    el.querySelector("button").onclick = () => {
+      t.muted = !t.muted;
+      if (!t.muted && t.vol === 0) t.vol = 1;
+      sync();
+    };
+    sync();
+    box.appendChild(el);
+  });
+}
+function renderExportPresets() {
+  const box = $("#expPresets");
+  box.innerHTML = "";
+  if (expTracks.length < 2) return;
+  const presets = [{ label: "Всё 100%", fn: t => ({ vol: 1, muted: false }) }];
+  if (expTracks.some(t => t.title === "Discord")) {
+    presets.push({ label: "Без Discord", fn: t => ({ vol: t.title === "Discord" ? 0 : 1, muted: t.title === "Discord" }) });
+  }
+  if (expTracks.some(t => t.title === "Микрофон")) {
+    presets.push({ label: "Без микрофона", fn: t => ({ vol: t.title === "Микрофон" ? 0 : 1, muted: t.title === "Микрофон" }) });
+  }
+  if (expTracks.some(t => t.title === "Комп")) {
+    presets.push({ label: "Только комп", fn: t => ({ vol: t.title === "Комп" ? 1 : 0, muted: t.title !== "Комп" }) });
+  }
+  presets.forEach(p => {
+    const b = document.createElement("button");
+    b.className = "btn";
+    b.textContent = p.label;
+    b.onclick = () => {
+      expTracks.forEach(t => Object.assign(t, p.fn(t)));
+      renderExportTracks();
+    };
+    box.appendChild(b);
+  });
+}
+async function openExport(c, fromPlayer) {
+  if (!c) return;
+  if (document.fullscreenElement) await document.exitFullscreen();
+  try {
+    const info = await api.export_info(c.path);
+    expClip = c;
+    expTracks = (info.tracks || []).map(t => {
+      const cur = fromPlayer && trackMode ? tracks.find(x => x.title === t.title) : null;
+      return { index: t.index, title: t.title, vol: cur ? cur.vol : 1, muted: cur ? cur.muted : false };
+    });
+    $("#expName").textContent = `${c.name} (${fmtMB(c.size)})`;
+    renderExportPresets();
+    renderExportTracks();
+    $("#exportModal").classList.add("show");
+  } catch (e) {
+    toast("Не удалось открыть экспорт: " + (e.message || e), true);
+  }
+}
+function setExportBusy(on) {
+  expBusy = on;
+  ["#expCancel", "#expSave", "#expClip"].forEach(s => { $(s).disabled = on; });
+}
+function closeExport() {
+  if (expBusy) return;
+  $("#exportModal").classList.remove("show");
+  expClip = null;
+}
+async function runExport(mode) {
+  if (!expClip || expBusy) return;
+  setExportBusy(true);
+  const payload = expTracks.map(t => ({ index: t.index, volume: t.muted ? 0 : t.vol }));
+  try {
+    if (mode === "clipboard") {
+      const res = await api.export_clipboard(expClip.path, payload);
+      if (res && res.ok) {
+        setExportBusy(false);
+        closeExport();
+        toast("Клип скопирован — нажми Ctrl+V в Discord или Telegram");
+      }
+    } else {
+      const res = await api.export_save(expClip.path, payload);
+      if (res && res.saved) {
+        setExportBusy(false);
+        closeExport();
+        toast(`Сохранено: ${res.name} (${fmtMB(res.size)})`);
+      }
+    }
+  } catch (e) {
+    toast("Ошибка экспорта: " + (e.message || e), true);
+  } finally {
+    setExportBusy(false);
+  }
+}
+$("#expCancel").onclick = closeExport;
+$("#exportModal").onclick = e => { if (e.target.id === "exportModal") closeExport(); };
+$("#expSave").onclick = () => runExport("save");
+$("#expClip").onclick = () => runExport("clipboard");
+window.addEventListener("keydown", e => {
+  if (!$("#exportModal").classList.contains("show")) return;
+  e.stopPropagation();
+  if (e.key === "Escape") { e.preventDefault(); closeExport(); }
 }, true);
 
 let wasSaving = false;
@@ -1087,6 +1243,7 @@ $("#plFwd").onclick = () => stepFrame(1);
 $("#plStage").onclick = togglePlay;
 $("#plStage").ondblclick = () => toggleFull();
 $("#plClose").onclick = closePlayer;
+$("#plExport").onclick = () => clipList[plIndex] && openExport(clipList[plIndex], true);
 $("#plDelete").onclick = () => clipList[plIndex] && askDelete(clipList[plIndex]);
 $("#plRename").onclick = () => clipList[plIndex] && inlineRename($("#plName"), clipList[plIndex]);
 $("#plPrev").onclick = () => openClip(plIndex + 1);
@@ -1161,6 +1318,7 @@ window.addEventListener("keydown", e => {
   else if (c === "ArrowDown") { handled(); setVol(plVol - .05); osd(Math.round(plVol * 100) + "%"); }
   else if (c === "KeyM") { handled(); $("#plMute").click(); }
   else if (c === "KeyF") { handled(); toggleFull(); }
+  else if (c === "KeyE") { handled(); if (clipList[plIndex]) openExport(clipList[plIndex], true); }
   else if (c === "Home") { handled(); seekTo(0); }
   else if (c === "End") { handled(); seekTo(vid.duration); }
   else if (/^Digit\d$/.test(c) || /^Numpad\d$/.test(c)) { handled(); seekTo(vid.duration * Number(c.slice(-1)) / 10); }
