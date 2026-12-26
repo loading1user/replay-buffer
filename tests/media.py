@@ -90,8 +90,23 @@ def check_backlog():
     np.testing.assert_array_equal(recovered, stereo)
 
 
+def check_frozen_capture():
+    rec = replay.Recorder({**replay.DEFAULT_CONFIG, "fps": 30})
+    # Segment rotation still happens when NVENC encodes nearly all repeats.
+    repeated = [116675, 494, 93, 89, 88] + [84] * 25
+    rec.frame_sizes.extend(repeated * 4)
+    assert replay.mostly_repeated(list(rec.frame_sizes))
+    rec.frame_sizes.extend([8400, 3200, 5100] * 10)
+    assert not replay.mostly_repeated(list(rec.frame_sizes)[-30:])
+    rec.gdigrab = True
+    mon = {"adapter": 0, "output": 0, "vendor": 0x10DE, "left": 0, "top": 0, "w": 1920, "h": 1080}
+    cmd = rec._cmd(Path("."), [], mon)
+    assert "gdigrab" in cmd and "-stats_enc_post:v" not in cmd
+
+
 if __name__ == "__main__":
+    check_frozen_capture()
     check_backlog()
     with tempfile.TemporaryDirectory() as tmp:
         check_media(Path(tmp))
-    print("PASS: audio backlog, segment muxing, default mix, legacy and new exports")
+    print("PASS: frozen capture, early save, audio backlog, segment muxing, default mix, legacy and new exports")

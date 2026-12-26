@@ -498,6 +498,36 @@ class Mixer:
 
 # ---------------------------------------------------------------- recorder
 
+def desktop_input(mon, fps):
+    return ["-f", "gdigrab", "-framerate", str(fps), "-draw_mouse", "1",
+            "-offset_x", str(mon["left"]), "-offset_y", str(mon["top"]),
+            "-video_size", f"{mon['w']}x{mon['h']}", "-i", "desktop"]
+
+
+def mostly_repeated(sizes):
+    # NVENC пишет короткие P-кадры даже при полностью застывшем источнике.
+    # Это только повод сравнить изображение с независимым захватом.
+    return (bool(sizes) and sum(size < 300 for size in sizes) >= len(sizes) * 0.70
+            and sum(size > 1400 for size in sizes) <= len(sizes) * 0.20)
+
+
+def desktop_moving(mon):
+    # Проверяем тот же экран через GDI. Статичное меню или рабочий стол
+    # не должны сбрасывать буфер. Кадры проверки остаются только в памяти.
+    cmd = [FFMPEG, "-v", "error", *desktop_input(mon, 8), "-frames:v", "8",
+           "-vf", "scale=160:90:flags=bilinear,format=gray", "-fps_mode", "passthrough",
+           "-f", "rawvideo", "pipe:1"]
+    try:
+        raw = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if len(raw) != 8 * 160 * 90:
+        return False
+    frames = np.frombuffer(raw, np.uint8).reshape(8, -1).astype(np.int16)
+    changes = np.mean(np.abs(np.diff(frames, axis=0)) > 10, axis=1)
+    return np.count_nonzero(changes > 0.01) >= 5
+
+
 class Recorder:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -511,6 +541,8 @@ class Recorder:
         self.mode = 0
         self.gdigrab = False
         self.dda_fails = 0
+        self.watch_frames = True
+        self.frame_sizes = deque(maxlen=4 * int(cfg["fps"]))
         self.titles = []
         self.last_span = None
         self.started_at = None
@@ -551,9 +583,7 @@ class Recorder:
         audio_input = 1
 
         if use_gdigrab:
-            cmd += ["-f", "gdigrab", "-framerate", str(fps), "-draw_mouse", "1",
-                    "-offset_x", str(mon["left"]), "-offset_y", str(mon["top"]),
-                    "-video_size", f"{mon['w']}x{mon['h']}", "-i", "desktop"]
+            cmd += desktop_input(mon, fps)
         elif use_complex_dda:
             cmd += ["-init_hw_device", f"d3d11va=dda:{adapter_idx}"]
             if enc.endswith("nvenc"):
@@ -614,6 +644,8 @@ class Recorder:
                     "-maxrate", br, "-b:v", br]
         else:
             cmd += ["-c:v", enc, "-preset", "veryfast", "-crf", str(cq - 4), "-maxrate", br, "-bufsize", br]
+        if self.watch_frames and not use_gdigrab:
+            cmd += ["-stats_enc_post:v", "pipe:2", "-stats_enc_post_fmt:v", "rbsize={size}"]
         # ключевой кадр ровно раз в сегмент, иначе сегменты выходят по 4+ сек
         cmd += ["-g", str(fps * SEGMENT_SEC), "-force_key_frames", f"expr:gte(t,n_forced*{SEGMENT_SEC})"]
         if has_audio:
@@ -645,20 +677,30 @@ class Recorder:
             log.info("ffmpeg: %s", subprocess.list2cmdline(cmd))
             started = time.time()
             self.stderr_tail.clear()
+            self.frame_sizes.clear()
             flags = NO_WINDOW
             if self.encoders[self.mode].endswith(("nvenc", "amf")):
                 flags |= subprocess.ABOVE_NORMAL_PRIORITY_CLASS
             self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE,
                                          bufsize=0, creationflags=flags)
-            threading.Thread(target=self._read_stderr, args=(self.proc,), daemon=True).start()
+            reader = threading.Thread(target=self._read_stderr, args=(self.proc,), daemon=True)
+            reader.start()
             if self.mixer.sources:
                 self.mixer.start(self.proc.stdin)
-            self._wait_for_capture()
+            switch_capture = self._wait_for_capture(mon)
+            reader.join(timeout=1)
             self.mixer.close()
             if self.stop_evt.is_set():
                 break
+            if switch_capture:
+                log.warning("DXGI повторяет кадры при движении на экране, перехожу на gdigrab")
+                self.gdigrab = True
+                continue
             log.error("ffmpeg упал (код %s): %s", self.proc.returncode, " | ".join(self.stderr_tail))
             tail = " ".join(self.stderr_tail).lower()
+            if self.watch_frames and "stats_enc_post" in tail:
+                self.watch_frames = False  # совместимость со старыми сборками FFmpeg
+                continue
             dda_error = any(k in tail for k in ("ddagrab", "error opening input", "error during demuxing"))
             encoder_broken = any(k in tail for k in (
                 "error while opening encoder", "openencodesessionex failed", "cannot load",
@@ -676,10 +718,9 @@ class Recorder:
                 self.dda_fails = 0
             self.stop_evt.wait(0.25 if encoder_broken else 2)
 
-    def _wait_for_capture(self):
-        # Размер последнего файла растёт и без видео. Признак живого захвата —
-        # смена сегмента, которую FFmpeg выполняет по ключевому видеокадру.
+    def _wait_for_capture(self, mon):
         latest = None
+        next_probe = 0
         deadline = time.monotonic() + 15  # дайте устройствам время на запуск
         while self.proc.poll() is None and not self.stop_evt.wait(1):
             segments = self.segments()
@@ -690,12 +731,28 @@ class Recorder:
                 log.error("Нет новых видеосегментов: перезапускаю захват (%s)", latest)
                 self.proc.kill()
                 break
+            if time.monotonic() < next_probe or len(self.frame_sizes) < self.frame_sizes.maxlen:
+                continue
+            if not mostly_repeated(list(self.frame_sizes)):
+                continue
+            next_probe = time.monotonic() + 15
+            # За секунду проверки обычный захват мог уже восстановиться.
+            if desktop_moving(mon) and mostly_repeated(list(self.frame_sizes)[-int(self.cfg["fps"]):]):
+                self.proc.kill()
+                self.proc.wait()
+                return True
         if self.stop_evt.is_set() and self.proc.poll() is None:
             self.proc.kill()
         self.proc.wait()
+        return False
 
     def _read_stderr(self, proc):
         for line in proc.stderr:
+            if proc is not self.proc:
+                return
+            if line.startswith(b"rbsize=") and line[7:].strip().isdigit():
+                self.frame_sizes.append(int(line[7:]))
+                continue
             line = line.decode("utf-8", "replace").strip()
             if line:
                 self.stderr_tail.append(line)
