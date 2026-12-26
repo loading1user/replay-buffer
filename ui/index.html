@@ -409,7 +409,7 @@
 
       <div class="card">
         <div class="card-title"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h2l3-7 4 14 3-7h6"/></svg><h2>Звук</h2></div>
-        <div class="row"><label class="l">Отдельные дорожки<small>В клипе общий звук + отдельно комп, Discord и микрофон — громкость каждой крутится прямо в плеере</small></label>
+        <div class="row"><label class="l">Отдельные дорожки<small>В MP4 общий звук. Отдельные дорожки для плеера и экспорта хранятся в подпапке Replay Audio.</small></label>
           <div class="ctl"><label class="toggle"><input type="checkbox" id="splitOn"><span></span></label></div></div>
         <div class="row" id="dcRow"><label class="l">Discord отдельно<small>Голоса из Discord своей дорожкой, а из звука компа он вычитается</small></label>
           <div class="ctl"><label class="toggle"><input type="checkbox" id="dcOn"><span></span></label></div></div>
@@ -1124,12 +1124,18 @@ function osd(text) {
 
 function setIcon(btn, name) { if (btn._icon !== name) { btn._icon = name; btn.innerHTML = ICONS[name]; } }
 
-function plUI() {
+function updateTimeline() {
   const d = vid.duration || 0, t = vid.currentTime;
-  $("#plTime").innerHTML = `${fmtT(t)} <span>/ ${fmtT(d)}</span>`;
+  $("#plTime").firstChild.nodeValue = fmtT(t) + " ";
   $("#plFrame").textContent = `кадр ${Math.min(frameCount(), Math.floor(t * plFps + 1e-3) + 1)} / ${frameCount()}`;
   const p = d ? t / d * 100 : 0;
   $("#tlFill").style.width = p + "%"; $("#tlKnob").style.left = p + "%";
+}
+
+function plUI() {
+  updateTimeline();
+  const d = vid.duration || 0;
+  $("#plTime span").textContent = "/ " + fmtT(d);
   if (vid.buffered.length) $("#tlBuf").style.width = (vid.buffered.end(vid.buffered.length - 1) / (d || 1) * 100) + "%";
   setIcon($("#plPlay"), vid.paused ? "play" : "pause");
   setIcon($("#plMute"), plMuted || plVol === 0 ? "mute" : "vol");
@@ -1137,19 +1143,32 @@ function plUI() {
   $$("#speed button").forEach(b => b.classList.toggle("on", Number(b.dataset.r) === vid.playbackRate));
 }
 
-// точное обновление времени на каждом показанном кадре
+// У одного video может быть только один активный цикл обновления таймлайна.
+let frameRequest = null, clipRequest = 0;
+function stopTimeline() {
+  if (frameRequest !== null) vid.cancelVideoFrameCallback(frameRequest);
+  frameRequest = null;
+}
 function onFrame(now, meta) {
   if (!stepping) plFrame = Math.floor(meta.mediaTime * plFps + 1e-3);
-  plUI();
-  if (player.classList.contains("show")) vid.requestVideoFrameCallback(onFrame);
+  updateTimeline();
+  frameRequest = vid.requestVideoFrameCallback(onFrame);
 }
 
-function releaseVideo() { resetTracks(); vid.pause(); vid.removeAttribute("src"); vid.load(); }
+function releaseVideo() {
+  clipRequest++;
+  stopTimeline();
+  resetTracks();
+  vid.pause(); vid.removeAttribute("src"); vid.load();
+}
 
 async function openClip(i, startAt = 0, startPaused = false) {
   const c = clipList[i]; if (!c) return;
+  const request = ++clipRequest;
   const info = await api.clip_info(c.path);
+  if (request !== clipRequest) return;
   if (!info) { toast("Клип не найден — возможно, удалён", true); loadClips(); return; }
+  stopTimeline();
   plIndex = i; plFps = info.fps || 60; plFrame = 0; plInfo = info;
   resetTracks();
   ensureCtx();  // создаём аудиоконтекст по клику — иначе браузер не даст ему играть
@@ -1161,7 +1180,7 @@ async function openClip(i, startAt = 0, startPaused = false) {
   // H.265 без системного декодера WebView2 не играет — берём H.264-превью (готовится на видеокарте за пару секунд)
   if (info.codec === "hevc" && !vid.canPlayType('video/mp4; codecs="hev1.1.6.L153.90"')) {
     src = await previewSrc(i);
-    if (!src) return;
+    if (!src || request !== clipRequest) return;
   }
   vid.src = src;
   vid.playbackRate = 1;
@@ -1169,7 +1188,7 @@ async function openClip(i, startAt = 0, startPaused = false) {
   if (!startPaused) vid.play().catch(() => {});
   if (info.tracks && info.tracks.length) loadTracks(info.tracks, loadToken).catch(e => api.log("tracks: " + e));
   renderMarks((info.meta && info.meta.kills) || [], info.duration);
-  vid.requestVideoFrameCallback(onFrame);
+  frameRequest = vid.requestVideoFrameCallback(onFrame);
   plUI();
 }
 
@@ -1205,9 +1224,8 @@ function renderMarks(kills, duration) {
 }
 
 function closePlayer() {
-  resetTracks();
+  releaseVideo();
   if (document.fullscreenElement) document.exitFullscreen();
-  vid.pause(); vid.removeAttribute("src"); vid.load();  // отпускаем файл
   player.classList.remove("show");
 }
 

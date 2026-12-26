@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import winreg
@@ -51,7 +52,7 @@ DEFAULT_CONFIG = {
     "autostart": False,
     "save_sound": "chime",       # chime | shutter | pop | coin | none | путь к .wav
     "sound_volume": 0.6,
-    "separate_tracks": True,     # в клипе: дорожка «всё» + отдельно комп / Discord / микрофон
+    "separate_tracks": True,     # в MP4 общий микс, в Replay Audio — раздельные дорожки
     "discord_track": True,       # Discord отдельной дорожкой (и вычитается из звука компа)
     "discord_volume": 1.0,
     "autoclip": True,            # автоклипы в CS2 через Game State Integration
@@ -237,20 +238,13 @@ class Buffered:
         with self.lock:
             self.buf.append(a)
             self.size += len(a)
-            # Защита от бесконечного роста очереди при подвисании читателя (держим до 2 сек)
-            while self.size > SR * 2 and len(self.buf) > 1:
+            # Переживаем задержки кодировщика, но ограничиваем память при зависшей трубе.
+            while self.size > 3 * SR and len(self.buf) > 1:
                 self.size -= len(self.buf.popleft())
 
     def take(self, n):
         out = np.zeros((n, 2), np.float32)
         with self.lock:
-            # Срезаем только накопленный дрейф сверх (n + 0.35с), чтобы никогда не выкидывать
-            # сэмплы, нужные текущему take(n), и не провоцировать периодические провалы звука.
-            max_keep = max(n + int(SR * 0.35), int(SR * 0.5))
-            target_keep = max(n + int(SR * 0.10), int(SR * 0.15))
-            if self.size > max_keep:
-                while self.size > target_keep and len(self.buf) > 1:
-                    self.size -= len(self.buf.popleft())
             got = 0
             while got < n and self.buf:
                 a = self.buf[0]
@@ -463,28 +457,31 @@ class Mixer:
         self.thread.start()
 
     def _run(self, pipe):
+        for source in self.sources:
+            with source.lock:
+                source.buf.clear()
+                source.size = 0
         t0 = time.perf_counter()
         self.t0_wall = time.time()
         written = 0
-        chunk = SR // 50  # 20 мс (960 сэмплов, <= 15 КБ для 8 кан.): pipe.write не клинит в цикле
+        block = SR // 100
+        # Читаем немного позади устройств, чтобы джиттер callback не превращался в тишину.
+        if self.stop_evt.wait(0.10):
+            return
         while not self.stop_evt.is_set():
-            now = time.perf_counter()
-            need = int((now - t0) * SR) - written
-            if need > SR * 2:
-                # Если ffmpeg подвис дольше 2 сек, догоняем мягко, без заливки гигантской тишины
-                written = int((now - t0) * SR) - chunk
-                need = chunk
-            while need >= chunk and not self.stop_evt.is_set():
-                parts = [s.take(chunk) for s in self.sources]
-                mix = np.sum(parts, axis=0) if parts else np.zeros((chunk, 2), np.float32)
+            due = int((time.perf_counter() - t0 - 0.08) * SR) - written
+            if due >= block:
+                need = min(due // block, 10) * block
+                parts = [s.take(need) for s in self.sources]
+                mix = np.sum(parts, axis=0) if parts else np.zeros((need, 2), np.float32)
                 frame = np.concatenate([mix] + parts, axis=1) if self.split else mix
                 try:
                     pipe.write((np.clip(frame, -1, 1) * 32767).astype("<i2").tobytes())
                 except Exception:
                     return
-                written += chunk
-                need -= chunk
-            self.stop_evt.wait(0.01)
+                written += need
+            else:
+                self.stop_evt.wait((block - due) / SR)
 
     def stop(self):
         self.stop_evt.set()
@@ -523,15 +520,9 @@ class Recorder:
     def _monitor(self):
         mons = dxgi_monitors()
         idx = int(self.cfg.get("monitor", 0) or 0)
-        if not mons:
-            return {"adapter": 0, "output": max(0, idx), "vendor": 0x10DE, "gpu": "",
-                    "w": 1920, "h": 1080, "left": 0, "top": 0, "primary": True}
-        if idx < 0 or idx >= len(mons):
-            log.warning("монитор %d не найден (всего %d), беру основной", idx, len(mons))
-            idx = 0
-        return mons[idx]
+        return mons[idx] if 0 <= idx < len(mons) else None
 
-    def _cmd(self, seg_dir, titles):
+    def _cmd(self, seg_dir, titles, mon):
         has_audio = bool(titles)
         c = self.cfg
         enc = self.encoders[self.mode]
@@ -543,16 +534,17 @@ class Recorder:
             cq, mbit = cq + 1, mbit * 0.65
         br = f"{mbit:.1f}M"
 
-        mon = self._monitor()
         adapter_idx = mon["adapter"]
         output_idx = mon["output"]
         is_nv_adapter = (mon["vendor"] == 0x10DE)
-        use_gdigrab = self.gdigrab
+        use_gdigrab = self.gdigrab or not mon.get("dxgi", True)
         # ddagrab через -f lavfi игнорирует -filter_hw_device и всегда берёт DXGI адаптер 0.
         # Для второго GPU (например, монитор на встроенной AMD/Intel графике) запускаем ddagrab
         # внутри -filter_complex с явным d3d11va=dda:<adapter_idx>, а для NVENC добавляем cuda=nv:0.
         use_complex_dda = (not use_gdigrab) and (adapter_idx != 0 or not is_nv_adapter)
-        zero_copy = (not use_gdigrab) and (not use_complex_dda) and (height is None) and enc.endswith("nvenc")
+        needs_resize = height is not None and mon["h"] > height
+        zero_copy = (not use_gdigrab and not use_complex_dda and not needs_resize
+                     and mon["w"] % 2 == 0 and mon["h"] % 2 == 0 and enc.endswith("nvenc"))
 
         size = f"-2:'min(ih,{height})':flags=bilinear:" if height else "trunc(iw/2)*2:trunc(ih/2)*2:"
         cmd = [FFMPEG, "-hide_banner", "-loglevel", "error"]
@@ -569,10 +561,12 @@ class Recorder:
             cmd += ["-filter_hw_device", "dda"]
             audio_input = 0
         else:
-            cmd += ["-f", "lavfi", "-i", f"ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=1"]
+            # Небольшая очередь между захватом и масштабированием сглаживает задержки кодировщика.
+            cmd += ["-thread_queue_size", "8", "-f", "lavfi", "-i",
+                    f"ddagrab=output_idx={output_idx}:framerate={fps}:draw_mouse=1"]
 
         if has_audio:
-            cmd += ["-thread_queue_size", "1024"]
+            cmd += ["-thread_queue_size", "1024", "-probesize", "32", "-analyzeduration", "0"]
             if c["audio_offset_ms"]:
                 cmd += ["-itsoffset", str(c["audio_offset_ms"] / 1000)]
             cmd += ["-f", "s16le", "-ar", str(SR), "-ac", str(2 * len(titles)), "-i", "pipe:0"]
@@ -613,7 +607,7 @@ class Recorder:
             # p2 + небольшой пул поверхностей: ~10% NVENC и меньше памяти, качество держит cq
             cmd += ["-c:v", enc, "-preset", "p2", "-surfaces", "8", "-delay", "0",
                     "-rc", "vbr", "-cq", str(cq), "-b:v", "0",
-                    "-maxrate", br, "-bufsize", br, "-spatial-aq", "1",
+                    "-maxrate", br, "-bufsize", br, "-spatial-aq", "0" if c["quality"] == "low" else "1",
                     "-forced-idr", "1"]  # без этого NVENC игнорирует принудительные ключевые кадры
         elif enc.endswith("amf"):
             cmd += ["-c:v", enc, "-quality", "balanced", "-rc", "qvbr", "-qvbr_quality_level", str(cq),
@@ -637,17 +631,25 @@ class Recorder:
 
     def _loop(self):
         while not self.stop_evt.is_set():
+            mon = self._monitor()
+            if mon is None:
+                log.warning("Выбранный монитор недоступен, жду подключения")
+                self.stop_evt.wait(2)
+                continue
             self.session_dir = BUF_DIR / datetime.now().strftime("s%Y%m%d_%H%M%S_%f")
             self.session_dir.mkdir(parents=True, exist_ok=True)
             self.started_at = time.time()
             self.mixer = Mixer(self.cfg)
             self.titles = self.mixer.titles if self.mixer.sources else []
-            cmd = self._cmd(self.session_dir, self.titles)
+            cmd = self._cmd(self.session_dir, self.titles, mon)
             log.info("ffmpeg: %s", subprocess.list2cmdline(cmd))
             started = time.time()
             self.stderr_tail.clear()
+            flags = NO_WINDOW
+            if self.encoders[self.mode].endswith(("nvenc", "amf")):
+                flags |= subprocess.ABOVE_NORMAL_PRIORITY_CLASS
             self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE,
-                                         bufsize=0, creationflags=NO_WINDOW)
+                                         bufsize=0, creationflags=flags)
             threading.Thread(target=self._read_stderr, args=(self.proc,), daemon=True).start()
             if self.mixer.sources:
                 self.mixer.start(self.proc.stdin)
@@ -657,23 +659,22 @@ class Recorder:
                 break
             log.error("ffmpeg упал (код %s): %s", self.proc.returncode, " | ".join(self.stderr_tail))
             tail = " ".join(self.stderr_tail).lower()
-            dda_error = any(k in tail for k in ("parsed_ddagrab", "ddagrab", "error opening input",
-                                                "error during demuxing", "could not open encoder before eof"))
-            encoder_broken = (not dda_error) and any(k in tail for k in (
+            dda_error = any(k in tail for k in ("ddagrab", "error opening input", "error during demuxing"))
+            encoder_broken = any(k in tail for k in (
                 "error while opening encoder", "openencodesessionex failed", "cannot load",
-                "no capable devices", "driver does not support", "unsupported device", "amf failed"))
-            if encoder_broken and time.time() - started < 8 and self.mode < len(self.encoders) - 1:
+                "no capable devices", "driver does not support", "unsupported device", "amf failed",
+                "failed to initialise amf", "unknown encoder", "cannot init cuda"))
+            if encoder_broken and self.mode < len(self.encoders) - 1:
                 self.mode += 1
                 log.info("пробую другой энкодер: %s", self.encoders[self.mode])
-            elif (not self.gdigrab) and any(k in tail for k in (
-                    "failed to enumerate dxgi output", "887a0004", "unsupported", "failed to create duplication")):
+            elif not self.gdigrab and (dda_error or len(self.segments()) < 2):
                 self.dda_fails += 1
                 if self.dda_fails >= 2:
                     self.gdigrab = True
                     log.warning("ddagrab не поддерживается на этом экране — переключаюсь на gdigrab")
             elif time.time() - started >= 15:
                 self.dda_fails = 0
-            self.stop_evt.wait(2)
+            self.stop_evt.wait(0.25 if encoder_broken else 2)
 
     def _wait_for_capture(self):
         # Размер последнего файла растёт и без видео. Признак живого захвата —
@@ -689,6 +690,8 @@ class Recorder:
                 log.error("Нет новых видеосегментов: перезапускаю захват (%s)", latest)
                 self.proc.kill()
                 break
+        if self.stop_evt.is_set() and self.proc.poll() is None:
+            self.proc.kill()
         self.proc.wait()
 
     def _read_stderr(self, proc):
@@ -734,18 +737,26 @@ class Recorder:
         since = pressed - dur
         session = self.session_dir
         before = self.segments()
-        if not before:
-            raise RuntimeError("буфер пуст — запись ещё не началась")
-        deadline = time.monotonic() + SEGMENT_SEC + 1
-        while time.monotonic() < deadline:
-            now = self.segments()
-            if self.session_dir != session or self.stop_evt.is_set():
-                raise RuntimeError("захват перезапускается — попробуйте ещё раз")
-            if now and now[-1] != before[-1]:
-                break
-            time.sleep(0.05)
+        if len(before) < 2:
+            # После смены монитора открытие устройства и выбор рабочего энкодера асинхронны.
+            startup_deadline = time.monotonic() + 15
+            while len(before) < 2 and time.monotonic() < startup_deadline and not self.stop_evt.wait(0.05):
+                session = self.session_dir
+                before = self.segments()
+            if len(before) < 2:
+                raise RuntimeError("монитор недоступен" if self._monitor() is None
+                                   else "не удалось получить видеокадры с выбранного монитора")
+            now = before
         else:
-            raise RuntimeError("нет новых видеокадров — клип не сохранён")
+            deadline = time.monotonic() + SEGMENT_SEC + 1
+            while time.monotonic() < deadline and not self.stop_evt.wait(0.05):
+                now = self.segments()
+                if self.session_dir != session or (now and now[-1] != before[-1]):
+                    break
+            else:
+                raise RuntimeError("нет новых видеокадров — клип не сохранён")
+        if self.session_dir != session or self.stop_evt.is_set():
+            raise RuntimeError("захват перезапускается — попробуйте ещё раз")
 
         # Последний файл ещё открыт. Берём только закрытые сегменты этой сессии.
         segs = [f for f in now[:-1] if f.stat().st_mtime >= since]
@@ -754,34 +765,41 @@ class Recorder:
         out = output_dir(self.cfg) / f"{name_hint}_{datetime.now():%Y-%m-%d_%H-%M-%S}.mp4"
         stamp = time.time_ns()
         tmp = BUF_DIR / f"clip_{stamp}.ts"
-        pending = out.with_name(f".clip_{stamp}.part")
         try:
             with tmp.open("wb") as w:
                 for s in segs:
                     with s.open("rb") as r:
                         shutil.copyfileobj(r, w)
-            cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-abort_on", "empty_output_stream",
-                   "-sseof", f"-{dur}", "-i", str(tmp), "-t", str(dur),
-                   "-map", "0:v:0", "-map", "0:a?", "-c", "copy", *self._track_meta(),
-                   "-movflags", "+faststart", "-f", "mp4", str(pending)]
-            result = subprocess.run(cmd, capture_output=True, creationflags=NO_WINDOW)
-            if result.returncode:
-                raise RuntimeError(result.stderr.decode("utf-8", "replace")[-500:])
-            pending.replace(out)
+            self._write_clip(out, ["-sseof", f"-{dur}", "-i", str(tmp)], ["-t", str(dur)])
         finally:
             tmp.unlink(missing_ok=True)
-            pending.unlink(missing_ok=True)
         end = self.origin() + (self.seg_index(segs[-1]) + 1) * SEGMENT_SEC
         self.last_span = (max(end - dur, self.origin() + self.seg_index(segs[0]) * SEGMENT_SEC), end)
         return out
 
-    def _track_meta(self):
-        """Подписи дорожек; «Всё» играет по умолчанию. В mp4 имя живёт в handler_name (его показывают плееры)."""
-        meta = []
-        for i, t in enumerate(self.titles):
-            meta += [f"-metadata:s:a:{i}", f"title={t}", f"-metadata:s:a:{i}", f"handler_name={t}",
-                     f"-disposition:a:{i}", "default" if i == 0 else "0"]
-        return meta
+    def _write_clip(self, out, inputs, limits=()):
+        stems = stem_file(out)
+        # Оба выхода используют один и тот же диапазон входных пакетов.
+        with tempfile.TemporaryDirectory(dir=out.parent, prefix=".replay-") as folder:
+            video, audio = Path(folder) / "clip.mp4", Path(folder) / "tracks.m4a"
+            cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-abort_on", "empty_output_stream",
+                   *inputs, *limits, "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+                   "-movflags", "+faststart", str(video)]
+            if len(self.titles) > 1:
+                cmd += list(limits)
+                for i, title in enumerate(self.titles[1:]):
+                    cmd += ["-map", f"0:a:{i + 1}", f"-metadata:s:a:{i}", f"handler_name={title}"]
+                cmd += ["-c:a", "copy", "-movflags", "+faststart", str(audio)]
+            run_media(cmd)
+            if audio.exists():
+                stems.parent.mkdir(exist_ok=True)
+                audio.rename(stems)
+            try:
+                video.rename(out)
+            except OSError:
+                if len(self.titles) > 1:
+                    stems.unlink(missing_ok=True)
+                raise
 
     def save_highlight(self, name_hint, windows, kills):
         """Нарезка вокруг киллов, как на Leetify: берём только секундные сегменты буфера, попавшие в окна,
@@ -824,13 +842,11 @@ class Recorder:
         # отрезки между собой — concat-демуксером: он сдвигает время, чтобы вырезанные паузы не стали дырами
         lst = BUF_DIR / f"hl_{stamp}.txt"
         lst.write_text("".join(f"file '{x.as_posix()}'\n" for x in parts), encoding="utf-8")
-        r = subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0",
-                            "-i", str(lst), "-map", "0:v:0", "-map", "0:a?", "-c", "copy", *self._track_meta(),
-                            "-movflags", "+faststart", str(out)], capture_output=True, creationflags=NO_WINDOW)
-        for x in parts + [lst]:
-            x.unlink(missing_ok=True)
-        if r.returncode != 0 or not out.exists():
-            raise RuntimeError(r.stderr.decode("utf-8", "replace")[-500:])
+        try:
+            self._write_clip(out, ["-f", "concat", "-safe", "0", "-i", str(lst)])
+        finally:
+            for x in parts + [lst]:
+                x.unlink(missing_ok=True)
         marks, offset = [], 0.0
         for run in runs:
             marks += [round(offset + k - run["start"], 2) for k in kills if run["start"] <= k <= run["end"]]
@@ -839,17 +855,8 @@ class Recorder:
 
     def stop(self):
         self.stop_evt.set()
-        if self.mixer:
-            self.mixer.stop()
         if self.proc and self.proc.poll() is None:
-            try:
-                self.proc.stdin.close()
-            except Exception:
-                pass
-            try:
-                self.proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
+            self.proc.kill()  # разблокирует и поток, пишущий PCM в stdin
         for t in (self.thread, self.cleaner):
             if t:
                 t.join(timeout=5)
@@ -1039,7 +1046,7 @@ def dxgi_monitors():
                                 od = DXGI_OUTPUT_DESC()
                                 if GetOutDesc(ovt[7])(outp, ctypes.byref(od)) == 0 and od.AttachedToDesktop:
                                     mi = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
-                                    primary = bool(od.Monitor and user32.GetMonitorInfoW(od.Monitor, ctypes.byref(mi)) and (mi.dwFlags & 1))
+                                    primary = bool(od.Monitor and user32.GetMonitorInfoW(wt.HMONITOR(od.Monitor), ctypes.byref(mi)) and (mi.dwFlags & 1))
                                     left, top, w, h = _physical_rect(od.DeviceName, od.DesktopCoordinates)
                                     mons.append({
                                         "adapter": ai, "output": oi,
@@ -1064,9 +1071,10 @@ def dxgi_monitors():
 
         def cb(h, hdc, rect, lp):
             mi = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
-            user32.GetMonitorInfoW(h, ctypes.byref(mi))
+            if not user32.GetMonitorInfoW(wt.HMONITOR(h), ctypes.byref(mi)):
+                return 1
             r = mi.rcMonitor
-            mons.append({"adapter": 0, "output": len(mons), "vendor": 0x10DE, "gpu": "",
+            mons.append({"dxgi": False, "adapter": 0, "output": len(mons), "vendor": 0, "gpu": "",
                          "name": "", "left": r.left, "top": r.top,
                          "w": r.right - r.left, "h": r.bottom - r.top,
                          "primary": bool(mi.dwFlags & 1)})
@@ -1110,28 +1118,43 @@ def clip_meta(clip):
         return {}
 
 
-def clip_audio_names(info):
-    """Список подписей всех аудиодорожек клипа в порядке потоков."""
+def stem_file(clip):
+    return clip.parent / "Replay Audio" / (clip.stem + ".m4a")
+
+
+def run_media(cmd):
+    result = subprocess.run(cmd, capture_output=True, creationflags=NO_WINDOW)
+    if result.returncode:
+        raise RuntimeError(result.stderr.decode("utf-8", "replace").strip()[-600:] or "Ошибка FFmpeg")
+
+
+def audio_layout(clip, info):
+    """Индексы источников для новых клипов и прежних MP4 с общим миксом в начале."""
     import re
+    source = stem_file(clip)
+    separate = source.is_file()
+    if separate:
+        info = clip_codec(source)
+    else:
+        source = clip
     names = []
     for block in re.split(r"\n(?=\s*Stream #)", info):
         if re.search(r"Stream #0:\d+.*: Audio:", block):
             m = re.search(r"(?:handler_name|title)\s*:\s*(.+)", block)
-            val = m.group(1).strip() if m else ""
-            names.append(val if val and val != "SoundHandler" else "")
-    return names
+            names.append(m.group(1).strip() if m and m.group(1).strip() != "SoundHandler" else "")
+    first = 0 if separate or len(names) <= 1 else 1
+    return source, [(i, names[i] or ("Всё" if len(names) == 1 else f"Дорожка {i + 1}"))
+                    for i in range(first, len(names))]
 
 
-def clip_tracks(clip, info):
-    """Отдельные аудиодорожки клипа (кроме нулевой — общего микса) в кэш .m4a для плеера, без пережатия."""
-    names = clip_audio_names(info)
-    if len(names) < 2:
+def clip_tracks(clip, source, layout):
+    if source == clip and len(layout) <= 1 and (not layout or layout[0][0] == 0):
         return []
     TRACK_DIR.mkdir(parents=True, exist_ok=True)
-    outs = [TRACK_DIR / f"{clip.stem}__{i}.m4a" for i in range(1, len(names))]
-    if not all(o.exists() and o.stat().st_mtime >= clip.stat().st_mtime for o in outs):
-        cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-i", str(clip)]
-        for i, o in enumerate(outs, 1):
+    outs = [TRACK_DIR / f"{clip.stem}__{j}.m4a" for j in range(1, len(layout) + 1)]
+    if not all(o.exists() and o.stat().st_mtime >= max(clip.stat().st_mtime, source.stat().st_mtime) for o in outs):
+        cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-i", str(source)]
+        for (i, _), o in zip(layout, outs):
             cmd += ["-map", f"0:a:{i}", "-c", "copy", "-vn", str(o)]
         subprocess.run(cmd, capture_output=True, creationflags=NO_WINDOW)
         # дорожки удалённых клипов и всё старше 30 клипов — в мусор
@@ -1142,43 +1165,49 @@ def clip_tracks(clip, info):
             if st not in alive or k >= 30:
                 for f in TRACK_DIR.glob(f"{st}__*.m4a"):
                     f.unlink(missing_ok=True)
-    return [(names[i] or f"Дорожка {i + 1}", o) for i, o in enumerate(outs, 1) if o.exists()]
+    return [(title, o) for (_, title), o in zip(layout, outs) if o.is_file() and o.stat().st_size]
 
 
 def export_clip_file(src, dst, tracks):
     """Экспортирует клип в универсальный однодорожечный MP4 с выбранной громкостью дорожек.
     Видео копируется без пережатия (-c:v copy), пересводится только звук — экспорт идёт < 1 сек."""
-    info = clip_codec(src)
-    n_audio = len(clip_audio_names(info))
+    source, layout = audio_layout(src, clip_codec(src))
+    indices = {i for i, _ in layout}
+    audio_input = int(source != src)
     active = []
     for t in (tracks or []):
         idx = int(t.get("index", 0))
         vol = max(0.0, min(4.0, float(t.get("volume", 1.0))))
-        if 0 <= idx < n_audio and vol > 0.001:
+        if idx in indices and vol > 0.001:
             active.append((idx, vol))
 
     dst = Path(dst)
+    if dst.resolve() == src.resolve() or stem_file(dst).exists():
+        raise ValueError("Выберите другое имя для экспорта, чтобы сохранить исходные дорожки")
     dst.parent.mkdir(parents=True, exist_ok=True)
     pending = dst.with_name(f".exp_{time.time_ns()}.part")
-    cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-i", str(src), "-map", "0:v:0", "-c:v", "copy"]
+    cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-i", str(src)]
+    if audio_input:
+        cmd += ["-i", str(source)]
+    cmd += ["-map", "0:v:0", "-c:v", "copy"]
     if not active:
         cmd += ["-an"]
     elif len(active) == 1 and abs(active[0][1] - 1.0) < 0.005:
-        cmd += ["-map", f"0:a:{active[0][0]}", "-c:a", "copy",
+        cmd += ["-map", f"{audio_input}:a:{active[0][0]}", "-c:a", "copy",
                 "-metadata:s:a:0", "title=Audio", "-metadata:s:a:0", "handler_name=Audio",
                 "-disposition:a:0", "default"]
     elif len(active) == 1:
         idx, vol = active[0]
-        cmd += ["-filter_complex", f"[0:a:{idx}]volume={vol:.3f},alimiter=limit=0.98[aout]",
+        cmd += ["-filter_complex", f"[{audio_input}:a:{idx}]volume={vol:.3f},alimiter=limit=0.98:level=false:latency=1[aout]",
                 "-map", "[aout]", "-c:a", "aac", "-b:a", "192k",
                 "-metadata:s:a:0", "title=Audio", "-metadata:s:a:0", "handler_name=Audio",
                 "-disposition:a:0", "default"]
     else:
-        parts = [f"[0:a:{idx}]volume={vol:.3f}[t{k}]" for k, (idx, vol) in enumerate(active)]
+        parts = [f"[{audio_input}:a:{idx}]volume={vol:.3f}[t{k}]" for k, (idx, vol) in enumerate(active)]
         ins = "".join(f"[t{k}]" for k in range(len(active)))
         graph = ";".join(parts) + (
             f";{ins}amix=inputs={len(active)}:duration=longest:dropout_transition=0:normalize=0,"
-            "alimiter=limit=0.98[aout]"
+            "alimiter=limit=0.98:level=false:latency=1[aout]"
         )
         cmd += ["-filter_complex", graph, "-map", "[aout]", "-c:a", "aac", "-b:a", "192k",
                 "-metadata:s:a:0", "title=Audio", "-metadata:s:a:0", "handler_name=Audio",
@@ -1322,13 +1351,13 @@ def retry(fn, tries=10):
             time.sleep(0.2)
 
 
-def to_recycle_bin(path):
+def to_recycle_bin(*paths):
     """Удаление в корзину Windows (SHFileOperation с FOF_ALLOWUNDO) — случайное удаление можно отменить."""
     class SHFILEOPSTRUCTW(ctypes.Structure):
         _fields_ = [("hwnd", wt.HWND), ("wFunc", wt.UINT), ("pFrom", wt.LPCWSTR), ("pTo", wt.LPCWSTR),
                     ("fFlags", ctypes.c_ushort), ("fAnyOperationsAborted", wt.BOOL),
                     ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", wt.LPCWSTR)]
-    op = SHFILEOPSTRUCTW(wFunc=3, pFrom=str(path) + "\0", fFlags=0x40 | 0x10 | 0x4 | 0x400)  # DELETE, ALLOWUNDO|NOCONFIRM|SILENT|NOERRORUI
+    op = SHFILEOPSTRUCTW(wFunc=3, pFrom="\0".join(map(str, paths)) + "\0", fFlags=0x40 | 0x10 | 0x4 | 0x400)
     rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
     if rc != 0 or op.fAnyOperationsAborted:
         raise OSError(f"не удалось удалить (код {rc})")
@@ -1397,7 +1426,8 @@ class Api:
 
     def delete_clip(self, path):
         p = self._own(path)
-        retry(lambda: to_recycle_bin(p))
+        stems = stem_file(p)
+        retry(lambda: to_recycle_bin(p, stems) if stems.exists() else to_recycle_bin(p))
         for f in clip_cache_files(p.stem):
             try:
                 f.unlink()
@@ -1418,9 +1448,18 @@ class Api:
         dst = p.with_name(name[:150] + ".mp4")
         if dst == p:
             return str(p)
-        if dst.exists():
+        stems, new_stems = stem_file(p), stem_file(dst)
+        if dst.exists() or new_stems.exists():
             raise ValueError("клип с таким именем уже есть")
-        retry(lambda: p.rename(dst))
+        moved_stems = stems.exists()
+        if moved_stems:
+            retry(lambda: stems.rename(new_stems))
+        try:
+            retry(lambda: p.rename(dst))
+        except OSError:
+            if moved_stems:
+                retry(lambda: new_stems.rename(stems))
+            raise
         for f in clip_cache_files(p.stem):
             if f.exists():
                 try:
@@ -1486,6 +1525,7 @@ class Api:
         fps = re.search(r"(\d+(?:\.\d+)?) fps", info)
         dur = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", info)
         res = re.search(r", (\d{3,5})x(\d{3,5})", info)
+        source, layout = audio_layout(p, info)
         return {
             "url": self._app.media.url("clips", p),
             "fps": float(fps.group(1)) if fps else 60.0,
@@ -1493,7 +1533,7 @@ class Api:
             "res": f"{res.group(1)}×{res.group(2)}" if res else "",
             "codec": "hevc" if hevc else "h264",
             "preview": self._app.media.url("previews", pv) if pv else None,
-            "tracks": [{"title": t, "url": self._app.media.url("tracks", f)} for t, f in clip_tracks(p, info)],
+            "tracks": [{"title": t, "url": self._app.media.url("tracks", f)} for t, f in clip_tracks(p, source, layout)],
             "meta": clip_meta(p),
         }
 
@@ -1519,13 +1559,8 @@ class Api:
     def export_info(self, path):
         """Список дорожек клипа для окна экспорта."""
         p = self._own(path)
-        names = clip_audio_names(clip_codec(p))
-        if len(names) >= 2:
-            tracks = [{"index": i, "title": names[i] or f"Дорожка {i + 1}"} for i in range(1, len(names))]
-        elif len(names) == 1:
-            tracks = [{"index": 0, "title": names[0] or "Звук"}]
-        else:
-            tracks = []
+        _, layout = audio_layout(p, clip_codec(p))
+        tracks = [{"index": i, "title": title} for i, title in layout]
         return {"name": p.stem, "tracks": tracks}
 
     def export_save(self, path, tracks):
